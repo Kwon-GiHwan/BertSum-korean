@@ -1,101 +1,88 @@
 #python 3.10
-
-#requirements
-# pip install 'git+https://github.com/SKTBrain/KoBERT.git#egg=kobert_tokenizer&subdirectory=kobert_hf'
-# pip install git+https://git@github.com/monologg/KoBERT-Transformers.git@master
-#pip install sentencepiece
-#pip install transformers
-#pip install torch
-
-from models import data_loader_train, data_loader_valid, model_builder, trainer
+from models import data_loader, model_builder, trainer
 from kobert_transformers.tokenization_kobert import KoBertTokenizer
-
-from pre_process import data_parser
 import pandas as pd
 from sklearn.model_selection import train_test_split as tts
 import torch
-import argparse
-import json
+from config.config import load_config
+from utils.logging_config import setup_logging
+import os
 
-def add_argument(file_loc):
-    parser = argparse.ArgumentParser()
+logger = setup_logging()
 
-    try:
-        config = json.load(open(file_loc, 'r'))
-        t_args = argparse.Namespace()
-        t_args.__dict__.update(config)
-        args = parser.parse_args(namespace=t_args)
+def run_training(args, device, model, tokenizer):
+    """
+    Runs the training and testing loop.
+    """
+    logger.info("Starting training...")
+    df = pd.read_excel(os.path.join(args.dir_name, args.train_file))
+    df = df[['atcl', 'tgid']].iloc[:100]
 
-        return args
+    dset_train, dset_test = tts(df, test_size=0.1, random_state=42)
 
-    except:
+    train_dataset = data_loader.SummarizationDataset(tokenizer, dset_train['atcl'], dset_train['tgid'], args, train=True)
+    test_dataset = data_loader.SummarizationDataset(tokenizer, dset_test['atcl'], dset_test['tgid'], args, train=True)
 
-        parser.add_argument("-dir_name", default='../data/korean')
-        parser.add_argument("-chk_point", default='../models/')
+    train_loader = torch.utils.data.DataLoader(train_dataset, batch_size=args.batch_size, num_workers=1)
+    test_loader = torch.utils.data.DataLoader(test_dataset, batch_size=args.batch_size, num_workers=1)
 
-        parser.add_argument("-tokenizer_len", default=512)
+    trainer_instance = trainer.Trainer(model, device, train_loader, test_loader, tokenizer, args)
 
-        parser.add_argument("-encoder", default='classifier', type=str,
-                            choices=['classifier', 'rnn'])
-        parser.add_argument("-mode", default='train', type=str, choices=['train', 'summary'])
+    for e in range(args.epoch):
+        logger.info(f"Epoch {e+1}/{args.epoch}")
+        trainer_instance.train()
+        trainer_instance.test()
+        model_save_path = os.path.join(args.chk_point, f"model_epoch_{e}.pt")
+        torch.save(model.state_dict(), model_save_path)
+        logger.info(f"Model saved to {model_save_path}")
+    logger.info("Training complete.")
 
-        parser.add_argument("-input_size", default=768)
-        parser.add_argument("-hidden_size", default=768)
-        parser.add_argument("-num_layer", default=2)
 
-        parser.add_argument("-drop_rate_encoder", default=0.5)
-        parser.add_argument("-drop_rate_bert", default=0.5)
+def run_summarization(args, device, model, tokenizer):
+    """
+    Runs the summarization logic.
+    """
+    logger.info("Starting summarization...")
+    df = pd.read_pickle(os.path.join(args.dir_name, args.valid_file))
+    df = df[['atcl']].iloc[:100]
 
-        parser.add_argument("-batch_size", default=8)
-        parser.add_argument("-warmup_rate", default=1)
-        parser.add_argument("-epoch", default=10)
-        parser.add_argument("-grad_norm", default=1)
-        parser.add_argument("-learn_rate", default=1)
+    summ_dataset = data_loader.SummarizationDataset(tokenizer, df['atcl'], args=args)
+    summ_loader = torch.utils.data.DataLoader(summ_dataset, batch_size=args.batch_size, num_workers=1)
+
+    trainer_instance = trainer.Trainer(model, device, None, None, tokenizer, args)
+
+    # Load a trained model checkpoint if available
+    if args.chk_point and os.path.exists(os.path.join(args.chk_point, "model_epoch_9.pt")):
+        model.load_state_dict(torch.load(os.path.join(args.chk_point, "model_epoch_9.pt")))
+        logger.info("Loaded model checkpoint for summarization.")
+
+    ret = trainer_instance.summarize(summ_loader)
+
+    df['summ'] = ret
+    output_path = os.path.join(args.dir_name, 'result.xlsx')
+    df.to_excel(output_path)
+    logger.info(f"Summarization complete. Results saved to {output_path}")
 
 
 if __name__ == '__main__':
-    argument = add_argument()
+    args = load_config()
+
+    logger.info("Application start")
+    logger.info(f"Arguments: {args}")
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    logger.info(f"Using device: {device}")
+
     model = model_builder.Summarizer().to(device)
     tokenizer = KoBertTokenizer.from_pretrained('monologg/kobert',
                                                 sp_model_kwargs={'nbest_size': -1, 'alpha': 0.6,
                                                                  'enable_sampling': True})
 
-    if(argument.mode == "train"):
-        epoch = argument.epoch
+    os.makedirs(args.chk_point, exist_ok=True)
 
-        df = pd.read_excel(argument.dir_name + argument.train_file)
-        df = df[['atcl', 'tgid']].iloc[:100]
+    if args.mode == "train":
+        run_training(args, device, model, tokenizer)
+    elif args.mode == "summarization":
+        run_summarization(args, device, model, tokenizer)
 
-        dset_train, dset_test = tts(df, test_size=0.1, random_state=42)
-
-        dset_train = data_loader_train.TrainDataset(tokenizer, dset_train, train=True)
-        dset_test = data_loader_train.TrainDataset(tokenizer, dset_test, train=True)
-
-        dset_train = torch.utils.data.DataLoader(dset_train, batch_size=argument.batch_size, num_workers=1)
-        dset_test = torch.utils.data.DataLoader(dset_test, batch_size=argument.batch_size, num_workers=1)
-
-        trainer = trainer.Trainer(model, device, dset_train, dset_test, argument)
-
-        for e in range(epoch):
-            trainer.train()
-            trainer.test()
-            torch.save(model, argument.dir_name + argument.chk_point)
-
-    elif(argument.mode == "summarization"):
-
-        df = pd.read_pickle(argument.dir_name + argument.valid_file)
-        df = df[['atcl']].iloc[:100]
-
-        dset_summ = data_loader_valid.ValidDataset(tokenizer, df, train=True)
-        dset_summ = torch.utils.data.DataLoader(dset_summ, batch_size=argument.batch_size, num_workers=1)
-
-        validator = trainer.Validator(model, device, tokenizer, dset_summ, argument)
-
-        ret = validator.summarize_task()
-
-        df['summ'] = ret
-
-        df.to_excel(argument.dir_name + 'result.xlsx')
-
+    logger.info("Application end")
